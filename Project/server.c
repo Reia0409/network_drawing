@@ -75,7 +75,7 @@ struct server {
 
 static volatile sig_atomic_t stop_requested;
 
-/* SIGINT·SIGTERM에서는 종료 표시만 한다. 파일 정리는 수신 루프를 빠져나온 main이 맡는다. */
+
 static void request_stop(int signo)
 {
     (void)signo;
@@ -108,7 +108,9 @@ static int decode_packet(const uint8_t *wire, size_t received, struct packet *ou
         rudp_get_u32(wire + RUDP_CRC_OFFSET) != rudp_packet_crc32(wire, received))
         return -1;
 
-    switch (type) {  /*서버가 처리하는 패킷은 SYN, DATA, FIN*/
+
+/*서버가 처리하는 패킷은 SYN, DATA, FIN*/
+    switch (type) {  
     case RUDP_SYN: {
         if (seq != 0 || length <= RUDP_NAME_OFFSET || length > RUDP_NAME_OFFSET + RUDP_MAX_NAME)
             return -1;
@@ -136,7 +138,7 @@ static int decode_packet(const uint8_t *wire, size_t received, struct packet *ou
     return 0;
 }
 
-/* 유효한 패킷마다 기존 세션을 찾는다. 없으면 SYN에 쓸 빈 자리, 표가 가득 찼으면 NULL을 돌려준다. */
+
 static struct session *find_slot(struct server *server, const struct sockaddr_in *peer, uint32_t id)
 {
     struct session *empty = NULL;
@@ -147,7 +149,7 @@ static struct session *find_slot(struct server *server, const struct sockaddr_in
                 empty = s;
         } else if (s->id == id && s->peer.sin_addr.s_addr == peer->sin_addr.s_addr &&
                    s->peer.sin_port == peer->sin_port) {
-            return s;  /* CRC가 맞아도 다른 송신자의 파일이나 과거 조각일 수 있어 주소·ID와 seq를 따로 본다. */
+            return s;  
         }
     }
     return empty;
@@ -217,7 +219,7 @@ static void send_reply(int fd, struct session *s, uint16_t type)
     }
 }
 
-/* 쓰기 실패·중단·만료 때 호출한다. 이 세션이 만든 부분 파일을 닫아 삭제하고 자리를 비운다. */
+
 static void discard_partial(struct server *server, struct session *s)
 {
     if (s->file != NULL && fclose(s->file) == EOF)
@@ -229,7 +231,6 @@ static void discard_partial(struct server *server, struct session *s)
 
 static FILE *create_output_file(int dir_fd, const char *name)
 {
-    /* SYN에서 검사한 단일 이름을 고정된 디렉터리 아래에 생성한다. O_EXCL이 이름 충돌과 심볼릭 링크를 거부한다. */
     int fd = openat(dir_fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0) {
         printf("SYN 거부, '%s' 생성 실패 (%s)\n", name, strerror(errno));
@@ -406,7 +407,7 @@ static int service_sessions(struct server *server, int64_t now)
         if (s->expires_at_ms <= now) {
             if (s->state == RECEIVING) {
                 printf("[세션 %" PRIu32 "] %d초 동안 전송이 없어 부분 파일 삭제\n",
-                       s->id, ACTIVE_IDLE_MS / MS_PER_SECOND);
+                        s->id, ACTIVE_IDLE_MS / MS_PER_SECOND);
                 discard_partial(server, s);
             } else {
                 *s = (struct session){0};
