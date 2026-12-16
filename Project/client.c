@@ -61,11 +61,16 @@ static int open_sender(struct sender *sender, const char *host, uint16_t port)
         return -1;
     }
 
+
+    /*UDP소켓생성 조건문*/
+
     for (const struct addrinfo *addr = addresses; addr != NULL; addr = addr->ai_next) {
-        int fd = socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
+        int fd = socket(addr->ai_family, 
+                        addr->ai_socktype, 
+                        addr->ai_protocol);
         if (fd < 0)
             continue;
-        /* UDP 상대를 지정하면 커널이 해당 주소와 포트의 응답만 전달한다. */
+            
         if (connect(fd, addr->ai_addr, addr->ai_addrlen) == 0) {
             sender->fd = fd;
             freeaddrinfo(addresses);
