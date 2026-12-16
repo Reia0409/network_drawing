@@ -17,6 +17,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef DEBUG
+#define DEBUG 0
+#endif
+#define LOG(...) do { if (DEBUG) printf(__VA_ARGS__); } while (0)
+
 struct sender {
     int fd;
     uint32_t session_id;
@@ -178,7 +183,7 @@ static int transmit(struct sender *sender, struct pending_packet *packet)
     packet->deadline_us = now + RUDP_RETRY_MS * 1000;
     if (++packet->attempts > 1)
         ++sender->retries;
-    printf("[송신] %s %" PRIu64 " | 본문 %zu바이트 | 시도 %d/%d%s\n",
+    LOG("[송신] %s %" PRIu64 " | 본문 %zu바이트 | 시도 %d/%d%s\n",
            packet_name[type], seq, packet->length - RUDP_HEADER_SIZE, packet->attempts,
            RUDP_MAX_ATTEMPTS, packet->attempts > 1 ? " (재전송)" : "");
     return 0;
@@ -200,7 +205,7 @@ static int send_control(struct sender *sender, uint16_t type, const uint8_t *pay
         if (result < 0)
             return -1;
         if (result == 1) {
-            printf("[수신] %s 0 확인\n", packet_name[expected]);
+            LOG("[수신] %s 0 확인\n", packet_name[expected]);
             return 0;
         }
     }
@@ -228,16 +233,63 @@ static void apply_ack(const struct reply *reply, struct pending_packet window[],
         return;
 
     /* 헤더 seq가 31이어도 [0,0], [2,31]이면 1은 미확인이다. 늦은 ACK도 기존 확인을 취소하지 않는다. */
-    printf("[수신] ACK 범위");
+    LOG("[수신] ACK 범위");
     for (size_t i = 0; i < length; i += RUDP_RANGE_SIZE) {
         uint64_t first = rudp_get_u64(body + i);
         uint64_t last = rudp_get_u64(body + i + 8);
-        printf(" [%" PRIu64 ",%" PRIu64 "]", first, last);
+        LOG(" [%" PRIu64 ",%" PRIu64 "]", first, last);
         /* 0부터의 누적 범위가 길어도 현재 32칸만 확인해야 재사용한 칸을 잘못 표시하지 않는다. */
         for (uint64_t seq = first < base ? base : first; seq <= last; ++seq)
             window[seq % RUDP_WINDOW].acknowledged = true;
     }
-    putchar('\n');
+    LOG("\n");
+}
+
+static int fill_window(struct sender *sender, FILE *file, uint64_t size,
+                       struct pending_packet window[], uint64_t base, uint64_t *next_seq)
+{
+    uint64_t next = *next_seq;
+    /* 비어 있는 칸을 먼저 채운다. 앞 조각 하나가 빠져 있으면 그 번호에서 32칸을 넘지 않는다. */
+    while (next - base < RUDP_WINDOW) {
+        size_t length = rudp_data_length(size, next);
+        if (length == 0)
+            break;
+        struct pending_packet *packet = &window[next % RUDP_WINDOW];
+        size_t n = fread(packet->wire + RUDP_HEADER_SIZE, 1, length, file);
+        if (n != length || ferror(file)) {
+            fprintf(stderr, "원본 파일 읽기 실패 또는 전송 중 파일 크기 감소\n");
+            return -1;
+        }
+        packet->length = rudp_encode_header(packet->wire, RUDP_DATA, sender->session_id, next, n);
+        packet->attempts = 0;
+        packet->acknowledged = false;
+        if (transmit(sender, packet) < 0)
+            return -1;
+        ++next;
+    }
+    *next_seq = next;
+    return 0;
+}
+
+/* 만료된 패킷만 다시 보내고 다음 응답 대기 기한을 반환한다. */
+static int64_t retransmit_expired(struct sender *sender, struct pending_packet window[],
+                                  uint64_t base, uint64_t next)
+{
+    int64_t now = now_us();
+    if (now < 0)
+        return -1;
+    int64_t earliest = INT64_MAX;
+    for (uint64_t seq = base; seq < next; ++seq) {
+        struct pending_packet *packet = &window[seq % RUDP_WINDOW];
+        if (packet->acknowledged)
+            continue;
+        /* Selective Repeat는 각 번호의 기한을 따로 검사한다. 다른 ACK가 와도 이 기한은 그대로다. */
+        if (packet->deadline_us <= now && transmit(sender, packet) < 0)
+            return -1;
+        if (packet->deadline_us < earliest)
+            earliest = packet->deadline_us;
+    }
+    return earliest;
 }
 
 /* [수업 참고] 발표 3·8장의 sender.c와 pi_client.c에서 파일 분할과 송신을 응용했다.
@@ -247,41 +299,14 @@ static int send_data(struct sender *sender, FILE *file, uint64_t size)
     struct pending_packet window[RUDP_WINDOW];
     uint64_t base = 0, next = 0;
     for (;;) {
-        /* 비어 있는 칸을 먼저 채운다. 앞 조각 하나가 빠져 있으면 그 번호에서 32칸을 넘지 않는다. */
-        while (next - base < RUDP_WINDOW) {
-            size_t length = rudp_data_length(size, next);
-            if (length == 0)
-                break;
-            struct pending_packet *packet = &window[next % RUDP_WINDOW];
-            size_t n = fread(packet->wire + RUDP_HEADER_SIZE, 1, length, file);
-            if (n != length || ferror(file)) {
-                fprintf(stderr, "원본 파일 읽기 실패 또는 전송 중 파일 크기 감소\n");
-                return -1;
-            }
-            packet->length = rudp_encode_header(packet->wire, RUDP_DATA, sender->session_id, next, n);
-            packet->attempts = 0;
-            packet->acknowledged = false;
-            if (transmit(sender, packet) < 0)
-                return -1;
-            ++next;
-        }
+        if (fill_window(sender, file, size, window, base, &next) < 0)
+            return -1;
         if (base == next)
             return 0;  /* 빈 파일도 여기서 바로 FIN 단계로 넘어간다. */
 
-        int64_t now = now_us();
-        if (now < 0)
+        int64_t earliest = retransmit_expired(sender, window, base, next);
+        if (earliest < 0)
             return -1;
-        int64_t earliest = INT64_MAX;
-        for (uint64_t seq = base; seq < next; ++seq) {
-            struct pending_packet *packet = &window[seq % RUDP_WINDOW];
-            if (packet->acknowledged)
-                continue;
-            /* Selective Repeat는 각 번호의 기한을 따로 검사한다. 다른 ACK가 와도 이 기한은 그대로다. */
-            if (packet->deadline_us <= now && transmit(sender, packet) < 0)
-                return -1;
-            if (packet->deadline_us < earliest)
-                earliest = packet->deadline_us;
-        }
         struct reply reply;
         int result = wait_for_reply(sender, RUDP_ACK, earliest, &reply);
         if (result < 0)
@@ -373,7 +398,7 @@ int main(int argc, char **argv)
     }
 
     setvbuf(stdout, NULL, _IOLBF, 0);
-    printf("[세션 %" PRIu32 "] '%s' %" PRIu64 "바이트 → %s:%u\n",
+    LOG("[세션 %" PRIu32 "] '%s' %" PRIu64 "바이트 → %s:%u\n",
            sender.session_id, name, size, argv[1], (unsigned)port);
     int64_t start = now_us();
     int result = start < 0 ? -1 : send_file(&sender, file, name, size);

@@ -53,7 +53,7 @@ cc -std=c11 -O2 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror Project/c
 cmp Project/protocol.h received/protocol.h
 ```
 
-`FIN_ACK 0 확인`과 `[완료]`가 나오면 전송이 끝났다. `cmp`는 두 파일이 같으면 출력 없이 성공한다. 서버는 `Ctrl+C`로 종료한다.
+클라이언트는 기본적으로 성공 시 `[완료]` 요약만 출력한다. 패킷별 송수신과 `FIN_ACK 0 확인`을 보려면 클라이언트 컴파일 명령에 `-DDEBUG=1`을 추가한다. `demo.py`는 상세 로그를 자동으로 켠다. `cmp`는 두 파일이 같으면 출력 없이 성공한다. 서버는 `Ctrl+C`로 종료한다.
 
 - 서버 사용법은 `./Project/server [포트 [수신디렉터리]]`, 클라이언트는 `./Project/client 서버주소 파일경로 [포트]`다. 기본 포트는 9000이다.
 - 직접 고른 파일을 보내려면 위 `./Project/client` 명령에서 `Project/protocol.h`를 사진이나 PDF 등 전송할 파일의 경로로 바꾼다.

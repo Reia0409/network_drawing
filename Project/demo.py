@@ -14,7 +14,7 @@ import time
 
 SOURCE = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
-FLAGS = "-std=c11 -O2 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror".split()
+FLAGS = "-std=c11 -DDEBUG=1 -O2 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror".split()
 HEADER = struct.Struct("!HHIQI")  # protocol.h 순서대로 종류, 본문 길이, 세션, seq, CRC
 ACK_RANGE = struct.Struct("!QQ")  # 첫 번호와 마지막 번호를 모두 포함
 WINDOW = 32
