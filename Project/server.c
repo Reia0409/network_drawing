@@ -198,6 +198,25 @@ static void discard_partial(struct server *server, struct session *s)
     *s = (struct session){0};
 }
 
+static FILE *create_output_file(int dir_fd, const char *name)
+{
+    /* SYN에서 검사한 단일 이름을 고정된 디렉터리 아래에 생성한다. O_EXCL이 이름 충돌과 심볼릭 링크를 거부한다. */
+    int fd = openat(dir_fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        printf("SYN 거부, '%s' 생성 실패 (%s)\n", name, strerror(errno));
+        return NULL;
+    }
+    FILE *file = fdopen(fd, "wb");
+    if (file == NULL) {
+        printf("SYN 거부, 파일 스트림 준비 실패 (%s)\n", strerror(errno));
+        close(fd);
+        if (unlinkat(dir_fd, name, 0) < 0)
+            perror("빈 파일 삭제");
+        return NULL;
+    }
+    return file;
+}
+
 /* 유효한 SYN에서 호출한다. 새 파일 준비나 기존 메타데이터 확인에 성공해야 SYN_ACK를 보낸다. */
 static void handle_syn(struct server *server, struct session *s, const struct sockaddr_in *peer,
                        const struct packet *p, int64_t now)
@@ -224,24 +243,19 @@ static void handle_syn(struct server *server, struct session *s, const struct so
         return;
     }
 
-    /* SYN에서 검사한 단일 이름을 고정된 디렉터리 아래에 생성한다. O_EXCL이 이름 충돌과 심볼릭 링크를 거부한다. */
-    int fd = openat(server->dir_fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-    if (fd < 0) {
-        printf("SYN 거부, '%s' 생성 실패 (%s)\n", name, strerror(errno));
+    FILE *file = create_output_file(server->dir_fd, name);
+    if (file == NULL)
         return;
-    }
-    FILE *file = fdopen(fd, "wb");
-    if (file == NULL) {
-        printf("SYN 거부, 파일 스트림 준비 실패 (%s)\n", strerror(errno));
-        close(fd);
-        if (unlinkat(server->dir_fd, name, 0) < 0)
-            perror("빈 파일 삭제");
-        return;
-    }
 
     /* UDP에는 연결별 소켓이 없다. recvfrom의 IP·포트를 보관해야 같은 ID를 구별하고 정확한 상대에게 답한다. */
-    *s = (struct session){ .state = RECEIVING, .peer = *peer, .id = p->session_id, .file = file,
-                           .total_size = size, .expires_at_ms = now + ACTIVE_IDLE_MS };
+    *s = (struct session){
+        .state = RECEIVING,
+        .peer = *peer,
+        .id = p->session_id,
+        .file = file,
+        .total_size = size,
+        .expires_at_ms = now + ACTIVE_IDLE_MS
+    };
     memcpy(s->name, name, name_length + 1);
     printf("SYN 수락, '%s' %" PRIu64 "바이트, 첫 기대 번호 0\n", name, size);
     send_reply(server->socket_fd, s, RUDP_SYN_ACK);
@@ -382,22 +396,18 @@ static void dispatch_packet(struct server *server, const struct sockaddr_in *pee
         handle_fin(server, s, now);
 }
 
-/* 시작 때 인자를 검사하고 수신 디렉터리와 UDP 소켓을 준비한다. -1이면 main이 열린 자원을 정리하고 종료한다. */
-static int start_server(struct server *server, int argc, char **argv)
+static long parse_port(const char *text)
 {
-    long port = RUDP_DEFAULT_PORT;
-    if (argc >= 2) {
-        char *end;
-        errno = 0;
-        port = strtol(argv[1], &end, 10);
-        if (errno != 0 || *end != '\0' || port < 1 || port > UINT16_MAX)
-            port = -1;
-    }
-    if (argc > 3 || port < 1) {
-        fprintf(stderr, "사용법: %s [포트(1~65535) [수신디렉터리]]\n", argv[0]);
+    char *end;
+    errno = 0;
+    long port = strtol(text, &end, 10);
+    if (errno != 0 || *end != '\0' || port < 1 || port > UINT16_MAX)
         return -1;
-    }
-    const char *directory = argc == 3 ? argv[2] : "received";
+    return port;
+}
+
+static int prepare_directory(struct server *server, const char *directory)
+{
     if (mkdir(directory, 0700) < 0 && errno != EEXIST) {
         perror("수신 디렉터리 생성");
         return -1;
@@ -407,18 +417,30 @@ static int start_server(struct server *server, int argc, char **argv)
         perror("수신 디렉터리 열기");
         return -1;
     }
+    return 0;
+}
 
+static int setup_socket(struct server *server, uint16_t port)
+{
     server->socket_fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (server->socket_fd < 0) {
         perror("socket");
         return -1;
     }
-    struct sockaddr_in local = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port),
-                                 .sin_addr.s_addr = htonl(INADDR_ANY) };
+    struct sockaddr_in local = {
+        .sin_family = AF_INET,
+        .sin_port = htons(port),
+        .sin_addr.s_addr = htonl(INADDR_ANY)
+    };
     if (bind(server->socket_fd, (const struct sockaddr *)&local, sizeof local) < 0) {
         perror("bind");
         return -1;
     }
+    return 0;
+}
+
+static int setup_signals(void)
+{
     struct sigaction action = { .sa_handler = request_stop };
     sigemptyset(&action.sa_mask);
     if (sigaction(SIGINT, &action, NULL) < 0 || sigaction(SIGTERM, &action, NULL) < 0) {
@@ -431,6 +453,23 @@ static int start_server(struct server *server, int argc, char **argv)
         perror("파일 크기 제한 신호 설정");
         return -1;
     }
+    return 0;
+}
+
+/* 초기화 도중 실패해도 main에서 close_server로 열린 자원을 정리한다. */
+static int start_server(struct server *server, int argc, char **argv)
+{
+    long port = argc >= 2 ? parse_port(argv[1]) : RUDP_DEFAULT_PORT;
+    if (argc > 3 || port < 1) {
+        fprintf(stderr, "사용법: %s [포트(1~65535) [수신디렉터리]]\n", argv[0]);
+        return -1;
+    }
+    const char *directory = argc == 3 ? argv[2] : "received";
+    if (prepare_directory(server, directory) < 0 ||
+        setup_socket(server, (uint16_t)port) < 0 ||
+        setup_signals() < 0)
+        return -1;
+
     printf("UDP 서버 대기 중, 포트 %ld, 수신 디렉터리 '%s'\n", port, directory);
     return 0;
 }
@@ -448,42 +487,39 @@ static void close_server(struct server *server)
         close(server->dir_fd);
 }
 
-/* socket·bind 후 recvfrom → 검사 → SYN/DATA/FIN 처리를 반복한다. 서버 자체 오류만 실패 종료로 돌려준다. */
-int main(int argc, char **argv)
+/* 패킷 수신과 세션 관리를 반복한다. 종료 신호는 정상 종료로 처리한다. */
+static int run_server(struct server *server)
 {
-    struct server server = { .socket_fd = -1, .dir_fd = -1 };
-    setvbuf(stdout, NULL, _IOLBF, 0);
-    int status = start_server(&server, argc, argv);
-    struct pollfd socket_event = { .fd = server.socket_fd, .events = POLLIN };
-    while (status == 0 && !stop_requested) {
+    struct pollfd socket_event = { .fd = server->socket_fd, .events = POLLIN };
+    while (!stop_requested) {
         int64_t now = monotonic_ms();
         if (now < 0) {
             perror("단조 시계 읽기");
-            status = -1;
-            break;
+            return -1;
         }
+
         /* 새 DATA가 오지 않아도 기한이 된 묶음 ACK를 보낸다. 다른 세션의 트래픽도 기한을 미루지 않는다. */
-        int ready = poll(&socket_event, 1, service_sessions(&server, now));
+        int ready = poll(&socket_event, 1, service_sessions(server, now));
         if (ready == 0 || (ready < 0 && errno == EINTR))
             continue;
         if (ready < 0) {
             perror("수신 대기");
-            status = -1;
-            break;
+            return -1;
         }
+
         uint8_t wire[RUDP_MAX_PACKET];
         struct sockaddr_in peer;
         socklen_t peer_len = sizeof peer;
         /* Linux의 MSG_TRUNC는 버퍼보다 큰 데이터그램의 원래 길이를 알려 주므로 정상 접두부만 받아들이지 않는다. */
-        ssize_t n = recvfrom(server.socket_fd, wire, sizeof wire, MSG_TRUNC | MSG_DONTWAIT,
+        ssize_t n = recvfrom(server->socket_fd, wire, sizeof wire, MSG_TRUNC | MSG_DONTWAIT,
                              (struct sockaddr *)&peer, &peer_len);
         if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
             continue;
         if (n < 0) {
             perror("recvfrom");
-            status = -1;
-            break;
+            return -1;
         }
+
         struct packet packet = {0};
         if (decode_packet(wire, (size_t)n, &packet) < 0) {
             printf("수신 %zd바이트 폐기, 패킷 형식 또는 CRC 오류\n", n);
@@ -492,11 +528,20 @@ int main(int argc, char **argv)
         now = monotonic_ms();
         if (now < 0) {
             perror("단조 시계 읽기");
-            status = -1;
-            break;
+            return -1;
         }
-        dispatch_packet(&server, &peer, &packet, now);
+        dispatch_packet(server, &peer, &packet, now);
     }
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    struct server server = { .socket_fd = -1, .dir_fd = -1 };
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    int status = start_server(&server, argc, argv);
+    if (status == 0)
+        status = run_server(&server);
     close_server(&server);
     return status == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
