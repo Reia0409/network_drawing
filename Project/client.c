@@ -29,11 +29,11 @@ struct sender {
 };
 
 static const char *const packet_name[] = {
-    [RUDP_SYN] = "SYN", 
+    [RUDP_SYN] = "SYN",
     [RUDP_SYN_ACK] = "SYN_ACK",
     [RUDP_DATA] = "DATA",
-    [RUDP_ACK] = "ACK", 
-    [RUDP_FIN] = "FIN", 
+    [RUDP_ACK] = "ACK",
+    [RUDP_FIN] = "FIN",
     [RUDP_FIN_ACK] = "FIN_ACK"
 };
 
@@ -93,24 +93,21 @@ static int64_t now_us(void)
 
 /* 각 조각의 원본 바이트와 응답 기한을 따로 보관한다. 재전송 때 파일을 다시 읽지 않는다. */
 struct pending_packet {
-                        uint8_t wire[RUDP_MAX_PACKET];
-                        size_t length;
-                        int attempts;
-                        int64_t deadline_us;
-                        bool acknowledged;
-                        };
+    uint8_t wire[RUDP_MAX_PACKET];
+    size_t length;
+    int attempts;
+    int64_t deadline_us;
+    bool acknowledged;
+};
 
 struct reply {
     uint8_t wire[RUDP_HEADER_SIZE + RUDP_MAX_ACK_BODY];
 };
 
-
 /* [수업 참고] 발표 9장의 concurrrent_server_poll.c와 11장 노트의 poll_ack_demo.c에서 poll 대기를 응용했다.
  * 가장 이른 기한까지만 기다린다. 1이면 응답을 처리하고, 0이면 만료된 패킷을 찾고, -1이면 전송을 중단한다. */
-static int wait_for_reply (const struct sender *sender, 
-                            uint16_t expected_type,
-                            int64_t deadline, 
-                            struct reply *reply)
+static int wait_for_reply(const struct sender *sender, uint16_t expected_type,
+                          int64_t deadline, struct reply *reply)
 {
     struct pollfd pfd = { .fd = sender->fd, .events = POLLIN };
     for (;;) {
@@ -144,13 +141,19 @@ static int wait_for_reply (const struct sender *sender,
             perror("응답 수신");
             return -1;
         }
+
+        /* 헤더를 읽기 전에 수신 길이와 버퍼 크기를 확인한다. */
         if (n < RUDP_HEADER_SIZE || (size_t)n > sizeof reply->wire)
             continue;
+
+        /* 본문 길이, 응답 종류, 세션 ID와 CRC가 모두 일치해야 한다. */
         if (rudp_get_u16(wire + RUDP_LENGTH_OFFSET) != n - RUDP_HEADER_SIZE ||
             rudp_get_u16(wire + RUDP_TYPE_OFFSET) != expected_type ||
             rudp_get_u32(wire + RUDP_SESSION_OFFSET) != sender->session_id ||
             rudp_get_u32(wire + RUDP_CRC_OFFSET) != rudp_packet_crc32(wire, (size_t)n))
             continue;
+
+        /* ACK 범위는 apply_ack()에서 검사한다. 제어 응답은 본문이 없고 seq가 0이어야 한다. */
         if (expected_type == RUDP_ACK ||
             (n == RUDP_HEADER_SIZE && rudp_get_u64(wire + RUDP_SEQ_OFFSET) == 0))
             return 1;
@@ -184,13 +187,14 @@ static int transmit(struct sender *sender, struct pending_packet *packet)
     if (++packet->attempts > 1)
         ++sender->retries;
     LOG("[송신] %s %" PRIu64 " | 본문 %zu바이트 | 시도 %d/%d%s\n",
-           packet_name[type], seq, packet->length - RUDP_HEADER_SIZE, packet->attempts,
-           RUDP_MAX_ATTEMPTS, packet->attempts > 1 ? " (재전송)" : "");
+        packet_name[type], seq, packet->length - RUDP_HEADER_SIZE, packet->attempts,
+        RUDP_MAX_ATTEMPTS, packet->attempts > 1 ? " (재전송)" : "");
     return 0;
 }
 
 /* 파일 시작과 종료는 한 번에 한 요청만 보낸다. 올바른 SYN_ACK 또는 FIN_ACK를 받은 경우에만 0을 돌려준다. */
-static int send_control(struct sender *sender, uint16_t type, const uint8_t *payload, size_t length)
+static int send_control(struct sender *sender, uint16_t type,
+                        const uint8_t *payload, size_t length)
 {
     uint16_t expected = type == RUDP_SYN ? RUDP_SYN_ACK : RUDP_FIN_ACK;
     struct pending_packet packet = {0};
@@ -399,7 +403,7 @@ int main(int argc, char **argv)
 
     setvbuf(stdout, NULL, _IOLBF, 0);
     LOG("[세션 %" PRIu32 "] '%s' %" PRIu64 "바이트 → %s:%u\n",
-           sender.session_id, name, size, argv[1], (unsigned)port);
+        sender.session_id, name, size, argv[1], (unsigned)port);
     int64_t start = now_us();
     int result = start < 0 ? -1 : send_file(&sender, file, name, size);
     int64_t end = now_us();
