@@ -19,7 +19,6 @@
 
 struct sender {
     int fd;
-    struct sockaddr_in server;
     uint32_t session_id;
     uint64_t retries;
 };
@@ -47,32 +46,33 @@ static int open_sender(struct sender *sender, const char *host, uint16_t port)
         return -1;
     }
 
-    struct addrinfo hints= {.ai_family = AF_INET, 
-                            .ai_socktype = SOCK_DGRAM };
+    struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_DGRAM };
     struct addrinfo *addresses;
-    int result = getaddrinfo(host, NULL, &hints, &addresses);
+    char service[6];
+    snprintf(service, sizeof service, "%u", (unsigned)port);
+    int result = getaddrinfo(host, service, &hints, &addresses);
     if (result != 0) {
         fprintf(stderr, "서버 주소 '%s' 조회 실패 (%s)\n", host, gai_strerror(result));
         return -1;
     }
 
     for (const struct addrinfo *addr = addresses; addr != NULL; addr = addr->ai_next) {
-        sender->fd = socket(addr->ai_family, 
-                            addr->ai_socktype, 
-                            addr->ai_protocol);
-        if (sender->fd >= 0) {
-            sender->server = *(const struct sockaddr_in *)addr->ai_addr;
-            sender->server.sin_port = htons(port);
-            break;
+        int fd = socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
+        if (fd < 0)
+            continue;
+        /* UDP 상대를 지정하면 커널이 해당 주소와 포트의 응답만 전달한다. */
+        if (connect(fd, addr->ai_addr, addr->ai_addrlen) == 0) {
+            sender->fd = fd;
+            freeaddrinfo(addresses);
+            return 0;
         }
+        int error = errno;
+        close(fd);
+        errno = error;
     }
-
+    perror("UDP 소켓 생성 또는 상대 주소 설정");
     freeaddrinfo(addresses);
-    if (sender->fd < 0) {
-        perror("UDP 소켓 생성");
-        return -1;
-    }
-    return 0;
+    return -1;
 }
 
 /* 대기 기한과 경과 시간을 계산할 때 시스템 시각 변경의 영향을 받지 않는 단조 시계를 읽는다. */
@@ -131,20 +131,15 @@ static int wait_for_reply (const struct sender *sender,
         }
 
         uint8_t *wire = reply->wire;
-        struct sockaddr_in from;
-        socklen_t from_len = sizeof from;
         /* Linux의 MSG_TRUNC는 버퍼보다 큰 데이터그램도 원래 길이를 알려 준다. */
-        ssize_t n = recvfrom(sender->fd, wire, sizeof reply->wire, MSG_TRUNC | MSG_DONTWAIT,
-                             (struct sockaddr *)&from, &from_len);
+        ssize_t n = recv(sender->fd, wire, sizeof reply->wire, MSG_TRUNC | MSG_DONTWAIT);
         if (n < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
                 continue;
             perror("응답 수신");
             return -1;
         }
-        if (n < RUDP_HEADER_SIZE || (size_t)n > sizeof reply->wire ||
-            from.sin_addr.s_addr != sender->server.sin_addr.s_addr ||
-            from.sin_port != sender->server.sin_port)
+        if (n < RUDP_HEADER_SIZE || (size_t)n > sizeof reply->wire)
             continue;
         if (rudp_get_u16(wire + RUDP_LENGTH_OFFSET) != n - RUDP_HEADER_SIZE ||
             rudp_get_u16(wire + RUDP_TYPE_OFFSET) != expected_type ||
@@ -171,8 +166,7 @@ static int transmit(struct sender *sender, struct pending_packet *packet)
     }
     ssize_t sent;
     do {
-        sent = sendto(sender->fd, packet->wire, packet->length, 0,
-                      (const struct sockaddr *)&sender->server, sizeof sender->server);
+        sent = send(sender->fd, packet->wire, packet->length, 0);
     } while (sent < 0 && errno == EINTR);
     if (sent != (ssize_t)packet->length) {
         fprintf(stderr, "패킷 송신 실패 (%s)\n", sent < 0 ? strerror(errno) : "송신 길이 불일치");
