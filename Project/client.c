@@ -25,8 +25,12 @@ struct sender {
 };
 
 static const char *const packet_name[] = {
-    [RUDP_SYN] = "SYN", [RUDP_SYN_ACK] = "SYN_ACK", [RUDP_DATA] = "DATA",
-    [RUDP_ACK] = "ACK", [RUDP_FIN] = "FIN", [RUDP_FIN_ACK] = "FIN_ACK"
+    [RUDP_SYN] = "SYN", 
+    [RUDP_SYN_ACK] = "SYN_ACK",
+    [RUDP_DATA] = "DATA",
+    [RUDP_ACK] = "ACK", 
+    [RUDP_FIN] = "FIN", 
+    [RUDP_FIN_ACK] = "FIN_ACK"
 };
 
 /* [수업 참고] 팀 발표 8장의 pi_client.c처럼 주소 후보를 순회하며 IPv4 UDP 소켓을 준비한다.
