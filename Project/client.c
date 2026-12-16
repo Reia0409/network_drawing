@@ -22,6 +22,8 @@
 #endif
 #define LOG(...) do { if (DEBUG) printf(__VA_ARGS__); } while (0)
 
+
+/* 구조체 sender: 클라이언트가 파일을 전송하는 동안 유지해야하는 정보를 저장*/
 struct sender {
     int fd;
     uint32_t session_id;
@@ -37,11 +39,10 @@ static const char *const packet_name[] = {
     [RUDP_FIN_ACK] = "FIN_ACK"
 };
 
-/* [수업 참고] 팀 발표 8장의 pi_client.c처럼 주소 후보를 순회하며 IPv4 UDP 소켓을 준비한다.
- * 성공하면 SYN부터 FIN까지 같은 소켓과 세션 ID를 쓴다. -1이면 main이 전송을 시작하지 않는다. */
+
+/* open_sender: 세션id를 생성하고 서버주소를 확인하고 UDP소켓을 준비한다 */
 static int open_sender(struct sender *sender, const char *host, uint16_t port)
 {
-    /* 실행 시각이 같은 두 전송도 서로 다른 ID를 고를 수 있게 Linux의 난수원을 쓴다. */
     ssize_t n;
     do {
         n = getrandom(&sender->session_id, sizeof sender->session_id, 0);
@@ -62,7 +63,7 @@ static int open_sender(struct sender *sender, const char *host, uint16_t port)
     }
 
 
-    /*UDP소켓생성 조건문*/
+    /*UDP소켓생성 & connect() 호출: 해당 소켓의 기본목적지 설정(매번 ip,포트 전달 안해도됨)*/
 
     for (const struct addrinfo *addr = addresses; addr != NULL; addr = addr->ai_next) {
         int fd = socket(addr->ai_family, 
@@ -70,7 +71,7 @@ static int open_sender(struct sender *sender, const char *host, uint16_t port)
                         addr->ai_protocol);
         if (fd < 0)
             continue;
-            
+
         if (connect(fd, addr->ai_addr, addr->ai_addrlen) == 0) {
             sender->fd = fd;
             freeaddrinfo(addresses);
@@ -85,7 +86,7 @@ static int open_sender(struct sender *sender, const char *host, uint16_t port)
     return -1;
 }
 
-/* 대기 기한과 경과 시간을 계산할 때 시스템 시각 변경의 영향을 받지 않는 단조 시계를 읽는다. */
+/* 단조시계 */
 static int64_t now_us(void)
 {
     struct timespec now;
@@ -96,7 +97,7 @@ static int64_t now_us(void)
     return (int64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
 }
 
-/* 각 조각의 원본 바이트와 응답 기한을 따로 보관한다. 재전송 때 파일을 다시 읽지 않는다. */
+/* 구조체 pending_packet: 패킷마다 전송상태와 정보를 독립적으로 관리 */
 struct pending_packet {
     uint8_t wire[RUDP_MAX_PACKET];
     size_t length;
@@ -105,18 +106,19 @@ struct pending_packet {
     bool acknowledged;
 };
 
+
+/*구조체 reply : 서버로부터 받은 응답 저장*/
 struct reply {
     uint8_t wire[RUDP_HEADER_SIZE + RUDP_MAX_ACK_BODY];
 };
 
-/* [수업 참고] 발표 9장의 concurrrent_server_poll.c와 11장 노트의 poll_ack_demo.c에서 poll 대기를 응용했다.
- * 가장 이른 기한까지만 기다린다. 1이면 응답을 처리하고, 0이면 만료된 패킷을 찾고, -1이면 전송을 중단한다. */
+
+/* wait_for_reply : ACK 수신대기 */
 static int wait_for_reply(const struct sender *sender, uint16_t expected_type,
                           int64_t deadline, struct reply *reply)
 {
     struct pollfd pfd = { .fd = sender->fd, .events = POLLIN };
     for (;;) {
-        /* 다른 세션의 응답이나 손상된 패킷이 도착해도 200ms를 처음부터 다시 세지 않는다. */
         int64_t now = now_us();
         if (now < 0)
             return -1;
@@ -138,7 +140,8 @@ static int wait_for_reply(const struct sender *sender, uint16_t expected_type,
         }
 
         uint8_t *wire = reply->wire;
-        /* Linux의 MSG_TRUNC는 버퍼보다 큰 데이터그램도 원래 길이를 알려 준다. */
+
+        /* recv() */
         ssize_t n = recv(sender->fd, wire, sizeof reply->wire, MSG_TRUNC | MSG_DONTWAIT);
         if (n < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
@@ -147,27 +150,24 @@ static int wait_for_reply(const struct sender *sender, uint16_t expected_type,
             return -1;
         }
 
-        /* 헤더를 읽기 전에 수신 길이와 버퍼 크기를 확인한다. */
+        /* 검사 */
         if (n < RUDP_HEADER_SIZE || (size_t)n > sizeof reply->wire)
             continue;
-
-        /* 본문 길이, 응답 종류, 세션 ID와 CRC가 모두 일치해야 한다. */
         if (rudp_get_u16(wire + RUDP_LENGTH_OFFSET) != n - RUDP_HEADER_SIZE ||
             rudp_get_u16(wire + RUDP_TYPE_OFFSET) != expected_type ||
             rudp_get_u32(wire + RUDP_SESSION_OFFSET) != sender->session_id ||
             rudp_get_u32(wire + RUDP_CRC_OFFSET) != rudp_packet_crc32(wire, (size_t)n))
             continue;
 
-        /* ACK 범위는 apply_ack()에서 검사한다. 제어 응답은 본문이 없고 seq가 0이어야 한다. */
+        /* 최종 응답 처리 */
         if (expected_type == RUDP_ACK ||
             (n == RUDP_HEADER_SIZE && rudp_get_u64(wire + RUDP_SEQ_OFFSET) == 0))
             return 1;
     }
 }
 
-/* [공개 RUDP 참고] timeout_callback()에서 기한이 지난 패킷의 재시도 횟수를 검사하고 다시 보내는 흐름을 응용했다.
- * https://github.com/andrewzk/Reliable-UDP/blob/a009a11d7500858519e04690bce6fee25e38bec7/rudp.c#L874-L911
- * 최초 송신과 재전송에 공통으로 쓴다. 해당 패킷의 기한만 갱신하며 -1이면 호출자가 전송을 중단한다. */
+
+/* transmit: SYN, DATA, FIN을 송신한다 */
 static int transmit(struct sender *sender, struct pending_packet *packet)
 {
     uint16_t type = rudp_get_u16(packet->wire + RUDP_TYPE_OFFSET);
@@ -197,7 +197,8 @@ static int transmit(struct sender *sender, struct pending_packet *packet)
     return 0;
 }
 
-/* 파일 시작과 종료는 한 번에 한 요청만 보낸다. 올바른 SYN_ACK 또는 FIN_ACK를 받은 경우에만 0을 돌려준다. */
+
+/*  SYN, FIN을 송신한다 */
 static int send_control(struct sender *sender, uint16_t type,
                         const uint8_t *payload, size_t length)
 {
@@ -220,9 +221,8 @@ static int send_control(struct sender *sender, uint16_t type,
     }
 }
 
-/* [공개 RUDP 참고] receive_callback()에서 대기 중인 패킷의 ACK를 확인하고 타이머를 해제하는 흐름을 참고했다.
- * https://github.com/andrewzk/Reliable-UDP/blob/a009a11d7500858519e04690bce6fee25e38bec7/rudp.c#L433-L448
- * 팀 규격에서는 범위 전체를 검사한 뒤 그 안의 번호만 확인한다. 잘못된 ACK는 송신 상태를 그대로 둔다. */
+
+/* ACK Range 해석 */
 static void apply_ack(const struct reply *reply, struct pending_packet window[],
                       uint64_t base, uint64_t next)
 {
@@ -235,30 +235,31 @@ static void apply_ack(const struct reply *reply, struct pending_packet window[],
         uint64_t first = rudp_get_u64(body + i);
         uint64_t last = rudp_get_u64(body + i + 8);
         if (first > last || last >= next || (i > 0 && first <= previous + 1))
-            return;  /* 아직 보내지 않은 번호나 겹치거나 병합되지 않은 범위는 인정하지 않는다. */
+            return;  
         previous = last;
     }
     if (rudp_get_u64(reply->wire + RUDP_SEQ_OFFSET) != previous)
         return;
 
-    /* 헤더 seq가 31이어도 [0,0], [2,31]이면 1은 미확인이다. 늦은 ACK도 기존 확인을 취소하지 않는다. */
+    
     LOG("[수신] ACK 범위");
     for (size_t i = 0; i < length; i += RUDP_RANGE_SIZE) {
         uint64_t first = rudp_get_u64(body + i);
         uint64_t last = rudp_get_u64(body + i + 8);
         LOG(" [%" PRIu64 ",%" PRIu64 "]", first, last);
-        /* 0부터의 누적 범위가 길어도 현재 32칸만 확인해야 재사용한 칸을 잘못 표시하지 않는다. */
         for (uint64_t seq = first < base ? base : first; seq <= last; ++seq)
             window[seq % RUDP_WINDOW].acknowledged = true;
     }
     LOG("\n");
 }
 
+
+/* 송신 윈도우 채우기 */
 static int fill_window(struct sender *sender, FILE *file, uint64_t size,
                        struct pending_packet window[], uint64_t base, uint64_t *next_seq)
 {
     uint64_t next = *next_seq;
-    /* 비어 있는 칸을 먼저 채운다. 앞 조각 하나가 빠져 있으면 그 번호에서 32칸을 넘지 않는다. */
+
     while (next - base < RUDP_WINDOW) {
         size_t length = rudp_data_length(size, next);
         if (length == 0)
@@ -280,7 +281,8 @@ static int fill_window(struct sender *sender, FILE *file, uint64_t size,
     return 0;
 }
 
-/* 만료된 패킷만 다시 보내고 다음 응답 대기 기한을 반환한다. */
+
+/* 타임아웃된 패킷 재전송 */
 static int64_t retransmit_expired(struct sender *sender, struct pending_packet window[],
                                   uint64_t base, uint64_t next)
 {
@@ -301,8 +303,7 @@ static int64_t retransmit_expired(struct sender *sender, struct pending_packet w
     return earliest;
 }
 
-/* [수업 참고] 발표 3·8장의 sender.c와 pi_client.c에서 파일 분할과 송신을 응용했다.
- * SYN_ACK 직후부터 가장 작은 미확인 번호(base)를 기준으로 최대 32개를 보낸다. 모두 확인하면 0, 실패하면 -1이다. */
+/* send_data: 데이터 전송 */
 static int send_data(struct sender *sender, FILE *file, uint64_t size)
 {
     struct pending_packet window[RUDP_WINDOW];
@@ -329,7 +330,8 @@ static int send_data(struct sender *sender, FILE *file, uint64_t size)
     }
 }
 
-/* 파일 하나의 SYN → DATA → FIN을 수행한다. FIN_ACK까지 확인해야 main이 성공을 출력한다. */
+
+/* send_file: 전송의 시작부터 종료까지 관리 */
 static int send_file(struct sender *sender, FILE *file, const char *name, uint64_t size)
 {
     uint8_t payload[RUDP_NAME_OFFSET + RUDP_MAX_NAME];
@@ -347,7 +349,8 @@ static int send_file(struct sender *sender, FILE *file, const char *name, uint64
     return send_control(sender, RUDP_FIN, NULL, 0);
 }
 
-/* SYN에 넣을 크기를 실제 열린 파일에서 얻는다. 실패하면 소켓을 열기 전에 main이 종료한다. */
+
+/* 원본 파일 열기 */
 static FILE *open_input(const char *path, uint64_t *size)
 {
     /* FIFO를 잘못 지정해도 쓰는 쪽을 기다리지 않고 파일 종류를 확인한다. */
