@@ -16,11 +16,19 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef DEBUG
+#define DEBUG 1
+#endif
+
 enum {
+    MS_PER_SECOND = 1000,
+    NS_PER_MS = 1000000,
+    MAX_POLL_WAIT_MS = MS_PER_SECOND,
+    ACK_SEQ_SIZE = sizeof(uint64_t),
     MAX_SESSIONS = 64,
-    ACTIVE_IDLE_MS = 60000,
+    ACTIVE_IDLE_MS = 60 * MS_PER_SECOND,
     /* 발표 설계의 FIN 재시도는 200ms × 10회 = 2초. 지연 여유 3초를 더해 5초간 FIN_ACK를 다시 보낸다. */
-    FIN_LINGER_MS = RUDP_RETRY_MS * RUDP_MAX_ATTEMPTS + 3000
+    FIN_LINGER_MS = RUDP_RETRY_MS * RUDP_MAX_ATTEMPTS + 3 * MS_PER_SECOND
 };
 
 struct packet {
@@ -71,7 +79,7 @@ static int64_t monotonic_ms(void)
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
         return -1;
-    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    return (int64_t)now.tv_sec * MS_PER_SECOND + now.tv_nsec / NS_PER_MS;
 }
 
 /* recvfrom 직후 요청 하나를 검사한다. 0일 때만 out을 채우고 -1이면 호출자가 무응답 폐기한다. */
@@ -140,7 +148,7 @@ static size_t encode_ranges(uint8_t *body, const struct session *s)
     size_t length = 0;
     if (s->expected_seq > 0) {
         rudp_put_u64(body, 0);
-        rudp_put_u64(body + 8, s->expected_seq - 1);
+        rudp_put_u64(body + ACK_SEQ_SIZE, s->expected_seq - 1);
         length = RUDP_RANGE_SIZE;
     }
     uint32_t bits = s->received;
@@ -155,7 +163,7 @@ static size_t encode_ranges(uint8_t *body, const struct session *s)
             bits >>= 1;
             ++seq;
         }
-        rudp_put_u64(body + length + 8, seq - 1);
+        rudp_put_u64(body + length + ACK_SEQ_SIZE, seq - 1);
         length += RUDP_RANGE_SIZE;
     }
     return length;
@@ -172,12 +180,14 @@ static void send_reply(int fd, struct session *s, uint16_t type)
         length = encode_ranges(body, s);
         if (length == 0)
             return;
-        seq = rudp_get_u64(body + length - 8);
+        seq = rudp_get_u64(body + length - ACK_SEQ_SIZE);
         s->pending_ack = 0;
-        printf("[세션 %" PRIu32 "] 묶음 ACK", s->id);
-        for (size_t i = 0; i < length; i += RUDP_RANGE_SIZE)
-            printf(" [%" PRIu64 ",%" PRIu64 "]", rudp_get_u64(body + i), rudp_get_u64(body + i + 8));
-        putchar('\n');
+        if (DEBUG) {
+            printf("[세션 %" PRIu32 "] 묶음 ACK", s->id);
+            for (size_t i = 0; i < length; i += RUDP_RANGE_SIZE)
+                printf(" [%" PRIu64 ",%" PRIu64 "]", rudp_get_u64(body + i), rudp_get_u64(body + i + ACK_SEQ_SIZE));
+            putchar('\n');
+        }
     }
     size_t total = rudp_encode_header(wire, type, s->id, seq, length);
     ssize_t sent = sendto(fd, wire, total, 0, (const struct sockaddr *)&s->peer, sizeof s->peer);
@@ -238,7 +248,8 @@ static void handle_syn(struct server *server, struct session *s, const struct so
         }
         if (s->state == RECEIVING)
             s->expires_at_ms = now + ACTIVE_IDLE_MS;
-        puts("SYN 중복, 파일과 기대 번호 유지, SYN_ACK 재전송");
+        if (DEBUG)
+            puts("SYN 중복, 파일과 기대 번호 유지, SYN_ACK 재전송");
         send_reply(server->socket_fd, s, RUDP_SYN_ACK);
         return;
     }
@@ -279,7 +290,8 @@ static void handle_data(struct server *server, struct session *s, const struct p
     uint32_t bit = 0;
     if (duplicate) {
         if (s->expected_seq - p->seq > RUDP_WINDOW) {
-            printf("오래된 DATA %" PRIu64 ", 응답 생략\n", p->seq);
+            if (DEBUG)
+                printf("오래된 DATA %" PRIu64 ", 응답 생략\n", p->seq);
             return;
         }
     } else {
@@ -293,7 +305,8 @@ static void handle_data(struct server *server, struct session *s, const struct p
     }
     if (duplicate) {
         /* ACK가 유실되면 같은 조각이 다시 올 수 있다. 이미 닫은 파일에도 접근하지 않는다. */
-        printf("DATA %" PRIu64 " 중복, 쓰기 생략, 묶음 ACK 재전송\n", p->seq);
+        if (DEBUG)
+            printf("DATA %" PRIu64 " 중복, 쓰기 생략, 묶음 ACK 재전송\n", p->seq);
         send_reply(server->socket_fd, s, RUDP_ACK);
         return;
     }
@@ -315,7 +328,8 @@ static void handle_data(struct server *server, struct session *s, const struct p
         ++s->expected_seq;
     }
     s->expires_at_ms = now + ACTIVE_IDLE_MS;
-    printf("DATA %" PRIu64 " 기록 완료, 다음 미수신 번호 %" PRIu64 "\n", p->seq, s->expected_seq);
+    if (DEBUG)
+        printf("DATA %" PRIu64 " 기록 완료, 다음 미수신 번호 %" PRIu64 "\n", p->seq, s->expected_seq);
 
     /* 첫 조각 기준으로 기한을 정한다. 여덟 개 미만만 도착해도 타임아웃 전에 응답한다. */
     if (s->pending_ack == 0)
@@ -329,7 +343,8 @@ static void handle_data(struct server *server, struct session *s, const struct p
 static void handle_fin(struct server *server, struct session *s, int64_t now)
 {
     if (s->state == COMPLETED) {
-        puts("FIN 중복, 닫기 생략, FIN_ACK 재전송");
+        if (DEBUG)
+            puts("FIN 중복, 닫기 생략, FIN_ACK 재전송");
     } else {
         /* 뒤쪽 조각부터 쓴 파일은 겉보기 크기만으로 중간 누락을 판단할 수 없다. */
         if (s->bytes_written != s->total_size || s->received != 0) {
@@ -355,14 +370,15 @@ static void handle_fin(struct server *server, struct session *s, int64_t now)
 /* 수신 루프에서 세션별 ACK와 만료를 처리한다. 가장 가까운 기한까지만 poll이 기다리도록 밀리초를 반환한다. */
 static int service_sessions(struct server *server, int64_t now)
 {
-    int wait_ms = 1000;
+    int wait_ms = MAX_POLL_WAIT_MS;
     for (size_t i = 0; i < MAX_SESSIONS; ++i) {
         struct session *s = &server->sessions[i];
         if (s->state == UNUSED)
             continue;
         if (s->expires_at_ms <= now) {
             if (s->state == RECEIVING) {
-                printf("[세션 %" PRIu32 "] 60초 동안 전송이 없어 부분 파일 삭제\n", s->id);
+                printf("[세션 %" PRIu32 "] %d초 동안 전송이 없어 부분 파일 삭제\n",
+                       s->id, ACTIVE_IDLE_MS / MS_PER_SECOND);
                 discard_partial(server, s);
             } else {
                 *s = (struct session){0};
@@ -382,9 +398,11 @@ static int service_sessions(struct server *server, int64_t now)
 static void dispatch_packet(struct server *server, const struct sockaddr_in *peer,
                             const struct packet *p, int64_t now)
 {
-    char ip[INET_ADDRSTRLEN];
-    const char *address = inet_ntop(AF_INET, &peer->sin_addr, ip, sizeof ip);
-    printf("[%s:%u 세션 %" PRIu32 "] ", address ? address : "?", (unsigned)ntohs(peer->sin_port), p->session_id);
+    if (DEBUG) {
+        char ip[INET_ADDRSTRLEN];
+        const char *address = inet_ntop(AF_INET, &peer->sin_addr, ip, sizeof ip);
+        printf("[%s:%u 세션 %" PRIu32 "] ", address ? address : "?", (unsigned)ntohs(peer->sin_port), p->session_id);
+    }
     struct session *s = find_slot(server, peer, p->session_id);
     if (p->type == RUDP_SYN)
         handle_syn(server, s, peer, p, now);
