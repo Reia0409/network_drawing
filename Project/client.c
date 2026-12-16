@@ -47,21 +47,26 @@ static int open_sender(struct sender *sender, const char *host, uint16_t port)
         return -1;
     }
 
-    struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_DGRAM };
+    struct addrinfo hints= {.ai_family = AF_INET, 
+                            .ai_socktype = SOCK_DGRAM };
     struct addrinfo *addresses;
     int result = getaddrinfo(host, NULL, &hints, &addresses);
     if (result != 0) {
         fprintf(stderr, "서버 주소 '%s' 조회 실패 (%s)\n", host, gai_strerror(result));
         return -1;
     }
+
     for (const struct addrinfo *addr = addresses; addr != NULL; addr = addr->ai_next) {
-        sender->fd = socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
+        sender->fd = socket(addr->ai_family, 
+                            addr->ai_socktype, 
+                            addr->ai_protocol);
         if (sender->fd >= 0) {
             sender->server = *(const struct sockaddr_in *)addr->ai_addr;
             sender->server.sin_port = htons(port);
             break;
         }
     }
+
     freeaddrinfo(addresses);
     if (sender->fd < 0) {
         perror("UDP 소켓 생성");
@@ -83,21 +88,24 @@ static int64_t now_us(void)
 
 /* 각 조각의 원본 바이트와 응답 기한을 따로 보관한다. 재전송 때 파일을 다시 읽지 않는다. */
 struct pending_packet {
-    uint8_t wire[RUDP_MAX_PACKET];
-    size_t length;
-    int attempts;
-    int64_t deadline_us;
-    bool acknowledged;
-};
+                        uint8_t wire[RUDP_MAX_PACKET];
+                        size_t length;
+                        int attempts;
+                        int64_t deadline_us;
+                        bool acknowledged;
+                        };
 
 struct reply {
     uint8_t wire[RUDP_HEADER_SIZE + RUDP_MAX_ACK_BODY];
 };
 
+
 /* [수업 참고] 발표 9장의 concurrrent_server_poll.c와 11장 노트의 poll_ack_demo.c에서 poll 대기를 응용했다.
  * 가장 이른 기한까지만 기다린다. 1이면 응답을 처리하고, 0이면 만료된 패킷을 찾고, -1이면 전송을 중단한다. */
-static int wait_for_reply(const struct sender *sender, uint16_t expected_type,
-                          int64_t deadline, struct reply *reply)
+static int wait_for_reply (const struct sender *sender, 
+                            uint16_t expected_type,
+                            int64_t deadline, 
+                            struct reply *reply)
 {
     struct pollfd pfd = { .fd = sender->fd, .events = POLLIN };
     for (;;) {
